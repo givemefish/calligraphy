@@ -37,7 +37,6 @@ label.remember{display:flex;gap:8px;align-items:center;justify-content:center;ma
 .card{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden;cursor:pointer}
 .card img{width:100%;height:200px;object-fit:cover;display:block;background:var(--line)}
 .card .meta{padding:10px 12px;font-size:13px}
-.card .author{font-weight:700}
 .card .cap{color:var(--muted);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .detail img.full{width:100%;border:1px solid var(--line);border-radius:8px;margin:10px 0;background:var(--card)}
 .caption{white-space:pre-wrap;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin:14px 0}
@@ -92,49 +91,63 @@ async function decryptBuf(buf){
   const iv=buf.slice(0,12), ct=buf.slice(12);
   return crypto.subtle.decrypt({name:'AES-GCM',iv},KEY,ct);
 }
-const PACKCACHE={};
-async function getPack(i){
-  if(!PACKCACHE[i]){
-    const r=await fetch('encrypted/'+FILES.packs[i]); if(!r.ok) throw new Error('fetch pack '+i);
-    PACKCACHE[i]=b64d(await r.text());
-    const keys=Object.keys(PACKCACHE);
-    if(keys.length>8) delete PACKCACHE[keys[0]]; // cap memory; evicted packs refetch on demand
-  }
-  return PACKCACHE[i];
+const THUMBCACHE={};
+async function fetchSegment(s){
+  const url=FILES.packBase+FILES.packs[s.pack];
+  const r=await fetch(url,{headers:{Range:`bytes=${s.offset}-${s.offset+s.length-1}`}});
+  if(!r.ok && r.status!==206) throw new Error('fetch pack '+s.pack+' '+r.status);
+  const buf=new Uint8Array(await r.arrayBuffer());
+  if(r.status===206) return buf;
+  return buf.subarray(s.offset,s.offset+s.length); // server ignored Range
 }
 async function fetchDec(path){
-  const rel=path.replace(/^encrypted\//,'');
-  const e=FILES.files[rel]; if(!e) throw new Error('unknown '+path);
-  // v2: file may span packs -> segments; v1 fallback: single {pack,offset,length}
-  const segs=e.segments||[{pack:e.pack,offset:e.offset,length:e.length}];
-  const total=segs.reduce((s,x)=>s+x.length,0);
+  const e=FILES.files[path]; if(!e) throw new Error('unknown '+path);
+  const total=e.segments.reduce((sum,x)=>sum+x.length,0);
   const buf=new Uint8Array(total); let pos=0;
-  for(const s of segs){
-    const pack=await getPack(s.pack);
-    buf.set(pack.subarray(s.offset,s.offset+s.length),pos); pos+=s.length;
+  for(const s of e.segments){
+    const part=await fetchSegment(s);
+    buf.set(part,pos); pos+=part.length;
   }
   return decryptBuf(buf.buffer);
 }
+async function thumbURL(id){
+  if(!THUMBCACHE[id]){
+    const buf=await fetchDec('thumb/'+id+'.bin');
+    THUMBCACHE[id]=URL.createObjectURL(new Blob([buf],{type:'image/webp'}));
+  }
+  return THUMBCACHE[id];
+}
 async function openWithKey(key){
   KEY=key;
-  const metaBuf=await fetchDec('encrypted/meta.bin');
+  const mr=await fetch('encrypted/meta.bin'); if(!mr.ok) throw new Error('meta '+mr.status);
+  const metaBuf=await decryptBuf(await mr.arrayBuffer());
   const meta=JSON.parse(new TextDecoder().decode(metaBuf));
   POSTS=meta.posts;
   $('geninfo').textContent=POSTS.length+' 則貼文 · 更新 '+meta.generated.slice(0,10);
   $('gate').classList.add('hidden'); $('app').classList.remove('hidden');
   renderList('');
 }
+let OBS=null;
 function renderList(q){
   q=q.trim().toLowerCase();
-  const list=POSTS.filter(p=>!q||p.author.toLowerCase().includes(q)||p.caption.toLowerCase().includes(q));
+  const list=POSTS.filter(p=>!q||p.caption.toLowerCase().includes(q));
   $('count').textContent=list.length+' 則';
-  $('grid').innerHTML=list.map((p,i)=>`
+  $('grid').innerHTML=list.map(p=>`
     <div class="card" data-id="${p.id}">
-      <img src="data:image/jpeg;base64,${p.thumbs[0]}" alt="">
-      <div class="meta">${p.author?`<span class="author">${esc(p.author)}</span> · `:''}${p.date}
+      <img data-thumb="${p.images[0]}" alt="">
+      <div class="meta">${p.date}${p.images.length>1?` · ${p.images.length} 張`:''}
       <div class="cap">${esc(p.caption)}</div></div>
     </div>`).join('');
   document.querySelectorAll('.card').forEach(c=>c.onclick=()=>showDetail(c.dataset.id));
+  if(OBS) OBS.disconnect();
+  OBS=new IntersectionObserver(entries=>{
+    for(const en of entries){
+      if(!en.isIntersecting) continue;
+      OBS.unobserve(en.target);
+      thumbURL(en.target.dataset.thumb).then(u=>{en.target.src=u;}).catch(()=>{});
+    }
+  },{rootMargin:'600px'});
+  document.querySelectorAll('img[data-thumb]').forEach(im=>OBS.observe(im));
 }
 function esc(s){return s.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 async function showDetail(id){
@@ -142,31 +155,19 @@ async function showDetail(id){
   $('listview').classList.add('hidden'); $('detailview').classList.remove('hidden');
   window.scrollTo(0,0);
   $('detail').innerHTML=`
-    ${p.author?`<h2 style="margin:4px 0">${esc(p.author)}</h2>`:''}
-    <div class="sub">${p.date}${p.permalink?` · <a href="${p.permalink}" target="_blank" rel="noopener">原貼文</a>`:''}</div>
+    <div class="sub">${p.date}</div>
     <div class="caption">${esc(p.caption)}</div>
     <div id="imgs"></div>`;
   const box=$('imgs');
-  for(const name of p.images){
+  for(const fid of p.images){
     const wrap=document.createElement('div');
     wrap.innerHTML='<p class="sub">載入圖片中…</p>';
     box.appendChild(wrap);
     try{
-      const buf=await fetchDec('encrypted/img/'+name.replace(/\.jpg$/,'.bin'));
-      const url=URL.createObjectURL(new Blob([buf],{type:'image/jpeg'}));
+      const buf=await fetchDec('img/'+fid+'.bin');
+      const url=URL.createObjectURL(new Blob([buf],{type:'image/webp'}));
       wrap.innerHTML=`<img class="full" src="${url}" alt="">
-        <div class="row"><button class="ghost orig">看原圖（未壓縮）</button></div>
-        <div class="origbox"></div>`;
-      wrap.querySelector('.orig').onclick=async ev=>{
-        ev.target.textContent='載入原圖中…';
-        try{
-          const ob=await fetchDec('encrypted/orig/'+name.replace(/\.jpg$/,'.bin'));
-          const ourl=URL.createObjectURL(new Blob([ob],{type:'image/jpeg'}));
-          wrap.querySelector('.origbox').innerHTML=
-            `<img class="full" src="${ourl}" alt=""><div class="row"><a href="${ourl}" download="${name.replace(/\.jpg$/,'-orig.jpg')}">下載原圖</a></div>`;
-          ev.target.remove();
-        }catch(e){ev.target.textContent='原圖載入失敗，再試一次';}
-      };
+        <div class="row"><a href="${url}" download="${fid}.webp">下載圖片</a></div>`;
     }catch(e){wrap.innerHTML='<p class="sub">圖片載入失敗</p>';}
   }
 }
