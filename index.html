@@ -97,14 +97,23 @@ async function getPack(i){
   if(!PACKCACHE[i]){
     const r=await fetch('encrypted/'+FILES.packs[i]); if(!r.ok) throw new Error('fetch pack '+i);
     PACKCACHE[i]=b64d(await r.text());
+    const keys=Object.keys(PACKCACHE);
+    if(keys.length>8) delete PACKCACHE[keys[0]]; // cap memory; evicted packs refetch on demand
   }
   return PACKCACHE[i];
 }
 async function fetchDec(path){
   const rel=path.replace(/^encrypted\//,'');
   const e=FILES.files[rel]; if(!e) throw new Error('unknown '+path);
-  const pack=await getPack(e.pack);
-  return decryptBuf(pack.slice(e.offset,e.offset+e.length).buffer);
+  // v2: file may span packs -> segments; v1 fallback: single {pack,offset,length}
+  const segs=e.segments||[{pack:e.pack,offset:e.offset,length:e.length}];
+  const total=segs.reduce((s,x)=>s+x.length,0);
+  const buf=new Uint8Array(total); let pos=0;
+  for(const s of segs){
+    const pack=await getPack(s.pack);
+    buf.set(pack.subarray(s.offset,s.offset+s.length),pos); pos+=s.length;
+  }
+  return decryptBuf(buf.buffer);
 }
 async function openWithKey(key){
   KEY=key;
