@@ -4,6 +4,6 @@
  "salt_b64": "LWEtPJa02XAVRp70qu/nrg==",
  "cipher": "AES-256-GCM",
  "format": "iv(12)||ct||tag(16)",
- "image_count": 429,
- "post_count": 293
+ "image_count": 1023,
+ "post_count": 755
 }
